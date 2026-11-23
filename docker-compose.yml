@@ -8,6 +8,12 @@ services:
     environment:
       # 写进程每隔 0.2s 追加一行，便于观察持有者与字节数变化
       WRITER_INTERVAL: "0.2"
+      # 状态上报故障注入（默认关闭）。演示慢上报/暂时写入失败时按需打开，例如：
+      #   STATUS_WRITE_DELAY=1.5 docker compose up
+      #   STATUS_FAIL_ATTEMPTS=6 docker compose up
+      STATUS_WRITE_DELAY: "${STATUS_WRITE_DELAY:-0}"
+      STATUS_FAIL_ATTEMPTS: "${STATUS_FAIL_ATTEMPTS:-0}"
+      STATUS_FAIL_WINDOW: "${STATUS_FAIL_WINDOW:-0}"
     volumes:
       # 日志与控制目录独立成卷，容器重建后历史文件仍在，便于复现问题
       - log_data:/var/log/recycler

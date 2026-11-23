@@ -6,6 +6,10 @@
   打开失败则继续写原文件（旧 fd 不动）；
 - 重开的两个延迟阶段内一直持有所选旧文件，期间网页仍可照常轮转；
 - 同时支持轮询控制目录和 SIGHUP 两种触发方式。
+
+状态上报是异步的（见 :mod:`app.status`）：写线程只做一次非阻塞入队，状态文件
+落盘慢或暂时失败都不会卡住日志追加，也不会打断"接上新日志 -> 延迟 -> 关闭旧 fd"
+的重开时序；上报线程会在恢复后把各任务的终态补齐。
 """
 from __future__ import annotations
 
@@ -19,9 +23,9 @@ from typing import Any
 
 if __package__ in (None, ""):  # 允许 python -I /path/to/writer.py 直接启动
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from app import procinspect
+    from app import procinspect, status
 else:
-    from . import procinspect
+    from . import procinspect, status
 
 
 class LoggerWriter:
@@ -31,6 +35,9 @@ class LoggerWriter:
         log_path: str,
         control_dir: str,
         interval: float = 0.2,
+        status_write_delay: float = 0.0,
+        status_fail_attempts: int = 0,
+        status_fail_window: float = 0.0,
     ) -> None:
         self.writer_id = writer_id
         self.log_path = os.path.abspath(log_path)
@@ -51,6 +58,15 @@ class LoggerWriter:
         os.makedirs(self.status_dir, exist_ok=True)
         os.makedirs(self.log_dir, exist_ok=True)
 
+        # 状态上报与写入路径解耦：落盘慢/失败只影响上报线程，不阻塞追加与重开。
+        self._reporter = status.StatusReporter(
+            writer_id,
+            self.status_dir,
+            write_delay=status_write_delay,
+            fail_attempts=status_fail_attempts,
+            fail_window=status_fail_window,
+        )
+
     # ------------------------------------------------------------------ 基本操作
     def _open_current_log(self) -> int:
         # O_APPEND 保证多进程/交错写入时不会互相覆盖
@@ -60,6 +76,7 @@ class LoggerWriter:
         self._fd = self._open_current_log()
         self._fd_inode = os.fstat(self._fd).st_ino
         self._write_pidfile()
+        self._reporter.start()
 
         signal.signal(signal.SIGHUP, self._on_sighup)
         signal.signal(signal.SIGTERM, self._on_sigterm)
@@ -69,6 +86,9 @@ class LoggerWriter:
         watcher.start()
         writer.start()
         self._stop.wait()
+        # 关停前尽最大努力把已入队的终态落盘；慢/失败也不能阻塞退出。
+        self.flush_status(timeout=2.0)
+        self._reporter.stop()
 
     def _on_sigterm(self, signum: int, frame: Any) -> None:
         self._stop.set()
@@ -124,6 +144,11 @@ class LoggerWriter:
             req_id = name[: -len(".json")]
             if req_id in self._seen_requests:
                 continue
+            if self._has_terminal_status(req_id):
+                # 本进程此前（或重启前）已经给出终态：结论保持不变，
+                # 不再重复执行重开，也不让新进度覆盖已显示的终态。
+                self._seen_requests.add(req_id)
+                continue
             req_path = os.path.join(self.requests_dir, name)
             try:
                 with open(req_path, "r", encoding="utf-8") as fh:
@@ -141,17 +166,41 @@ class LoggerWriter:
     def _status_path(self, req_id: str) -> str:
         return os.path.join(self.status_dir, f"{req_id}__{self.writer_id}.json")
 
-    def _write_status(self, req_id: str, status: dict[str, Any]) -> None:
-        path = self._status_path(req_id)
-        tmp = path + ".tmp"
-        payload = {"writer_id": self.writer_id, "pid": os.getpid(), **status}
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.rename(tmp, path)
+    def _has_terminal_status(self, req_id: str) -> bool:
+        try:
+            with open(self._status_path(req_id), "r", encoding="utf-8") as fh:
+                return json.load(fh).get("state") in status.TERMINAL_STATES
+        except (OSError, ValueError):
+            return False
+
+    def _write_status(self, req_id: str, status_payload: dict[str, Any]) -> None:
+        """非阻塞上报：入队后立即返回，落盘由上报线程完成。
+
+        旧实现会在这里做 ``fsync`` + ``rename``，慢盘时写线程被拖住、写失败时
+        异常还会打断重开流程；现在写线程只付出一次入队开销。
+        """
+        payload = {"writer_id": self.writer_id, "pid": os.getpid(), **status_payload}
+        self._reporter.submit(req_id, payload)
+
+    def flush_status(self, timeout: float = 5.0) -> bool:
+        """等待状态全部落盘（自测/关停时使用）。"""
+        return self._reporter.wait_idle(timeout)
 
     def _handle_request(self, req_id: str, req: dict[str, Any]) -> None:
+        """重开处理入口：任何意外异常都落一个终态，避免任务永远停在进度态。"""
+        try:
+            self._handle_request_inner(req_id, req)
+        except Exception as exc:  # noqa: BLE001 - 单个任务失败不能打死写进程
+            target_inode = req.get("inode")
+            self._write_status(req_id, {
+                "state": "failed",
+                "phase": "internal_error",
+                "message": f"重开处理异常：{type(exc).__name__}: {exc}",
+                "target_inode": target_inode,
+                "held_inode": self._fd_inode,
+            })
+
+    def _handle_request_inner(self, req_id: str, req: dict[str, Any]) -> None:
         target_inode = req.get("inode")
         if not isinstance(target_inode, int):
             return
@@ -296,8 +345,20 @@ def main() -> None:
     log_path = os.environ.get("LOG_PATH", "/var/log/recycler/app.log")
     control_dir = os.environ.get("CONTROL_DIR", "/var/run/log-recycler")
     interval = float(os.environ.get("WRITER_INTERVAL", "0.2"))
+    # 故障注入（演示/自测用）：让状态上报变慢或暂时失败，验证重开不被打断。
+    status_write_delay = float(os.environ.get("STATUS_WRITE_DELAY", "0"))
+    status_fail_attempts = int(os.environ.get("STATUS_FAIL_ATTEMPTS", "0"))
+    status_fail_window = float(os.environ.get("STATUS_FAIL_WINDOW", "0"))
 
-    writer = LoggerWriter(writer_id, log_path, control_dir, interval)
+    writer = LoggerWriter(
+        writer_id,
+        log_path,
+        control_dir,
+        interval,
+        status_write_delay=status_write_delay,
+        status_fail_attempts=status_fail_attempts,
+        status_fail_window=status_fail_window,
+    )
     writer.start()
 
 

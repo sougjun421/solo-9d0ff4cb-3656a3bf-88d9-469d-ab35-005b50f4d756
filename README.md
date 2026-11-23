@@ -18,6 +18,7 @@
 ├── app/
 │   ├── procinspect.py   # 扫描 /proc：被持有文件、实际占用字节、全部持有进程
 │   ├── writer.py        # 样例写进程（O_APPEND 持续写 + 两阶段安全重开）
+│   ├── status.py        # 异步任务状态上报（非阻塞入队 + 失败重试补齐 + 终态保护）
 │   ├── control.py       # web 与 writer 之间的控制目录协议（JSON + SIGHUP）
 │   └── web.py           # Flask 应用与全部 HTTP 路由
 ├── templates/index.html # 中文值班页面（五个分区）
@@ -27,7 +28,8 @@
 ├── docker-compose.yml
 ├── requirements.txt
 └── tests/
-    ├── selftest.py          # 端到端自测（7 个场景）
+    ├── selftest.py          # 端到端自测（9 个场景）
+    ├── test_status.py       # 状态上报单元测试（4 个）
     └── test_procinspect.py  # /proc 扫描单元测试（3 个）
 ```
 
@@ -67,6 +69,27 @@ docker compose up --build
 3. **释放确认**：页面/API 重新扫描 `/proc`，确认该 inode 已无任何持有者才报「已释放」，
    否则逐个列出剩余进程。
 
+### 任务状态落盘与日志追加解耦
+
+每个 writer 有一条独立的状态上报线程（`app/status.py`），写线程只做一次非阻塞入队：
+
+- **状态写入变慢**：写线程不再在全局锁内同步 `fsync`，日志追加和 `holding → switched
+  → 关闭旧 fd` 的时序都不受影响，旧 fd 仍按设置的延迟关闭。
+- **状态写入暂时失败**：上报线程保留该条目、退避重试；恢复后把各任务的**实际终态**
+  补齐。补报只重写状态文件，不会重新执行重开动作。
+- **积压进度过时**：同一任务一旦产生终态，之后积压的 `in_progress` 进度直接略过；
+  页面已显示的 `done / failed / skipped / noop` 结论不会被回退覆盖。
+- 状态文件字段与原格式一致（`writer_id`、`pid`、`state`、`phase`、`message` 及各阶段的
+  inode 字段），页面和 `control.read_task` 无需改动。
+
+复现用的故障注入环境变量（默认关闭）：
+
+| 变量 | 含义 |
+| --- | --- |
+| `STATUS_WRITE_DELAY` | 每次状态落盘前的人为延迟（秒），模拟慢盘 |
+| `STATUS_FAIL_ATTEMPTS` | 启动后前 N 次状态写入失败，模拟暂时写入失败 |
+| `STATUS_FAIL_WINDOW` | 启动后前 N 秒内的状态写入失败 |
+
 ### 复现「重开期间再次轮转」的交错
 
 在分区③对旧 inode 发起重开，把「打开前延迟」填 10 秒；提交后到分区①再点一次轮转。
@@ -93,7 +116,8 @@ writer 只使用标准库；Web 需要 Flask：
 
 ```bash
 python3 -m unittest tests.test_procinspect -v          # 单元测试（3 个）
-python3 -m unittest tests.selftest -v                  # 端到端（5 个场景）
+python3 -m unittest tests.test_status -v               # 状态上报单元测试（4 个）
+python3 -m unittest tests.selftest -v                  # 端到端（9 个场景）
 # 若 Flask 装在自定义目录：PYTHONPATH=<site-dir> python3 -m unittest tests.selftest -v
 ```
 
@@ -105,7 +129,9 @@ python3 -m unittest tests.selftest -v                  # 端到端（5 个场景
 - D：释放确认在仍有持有者时列出剩余进程；
 - E：全程 writer 不崩溃、日志持续追加；
 - F：对同一 inode 并发/重复发起重开，后到的请求 skipped，进程不崩溃、最终一致释放；
-- G：无人轮转时对当前 inode 重开，报 noop 且 fd 不变。
+- G：无人轮转时对当前 inode 重开，报 noop 且 fd 不变；
+- H：`STATUS_WRITE_DELAY` 模拟慢上报，日志仍持续增长、旧 fd 按延迟释放、终态补齐；
+- I：`STATUS_FAIL_ATTEMPTS` 模拟暂时写入失败，重开仍完成、恢复后补齐实际终态。
 
 ## 控制目录协议
 
@@ -120,5 +146,6 @@ python3 -m unittest tests.selftest -v                  # 端到端（5 个场景
 
 - 页面按 inode 标识一份被删除的日志（删除后原路径已不可用），同 inode 多进程聚合展示。
 - 重开请求面向当前所有持有目标 inode 的 writer；writer 重启后不再处理重启前的请求
-  （控制目录里会留下无报告的任务记录，可在分区⑤手动清除）。
+  （控制目录里会留下无报告的任务记录，可在分区⑤手动清除）。若重启前该任务在本进程
+  已留下终态，重启后也不会覆盖该结论。
 - 演示用途，未加登录认证；所有文件操作被限制在配置的日志目录内。

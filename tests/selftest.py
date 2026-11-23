@@ -6,6 +6,8 @@
   场景 B：重开期间（延迟窗口内）再次轮转，重开后必须接上"当时的当前日志"；
   场景 C：故障注入，打开失败时继续写原文件；
   场景 D：release-check 在仍有持有者时如实列出剩余进程。
+  场景 H：状态上报变慢时，日志仍持续追加、旧 fd 仍按延迟释放、终态最终补齐；
+  场景 I：状态上报暂时写入失败时，重开仍完成、恢复后补齐各任务实际终态。
 
 直接运行：
   PYTHONPATH=/workspace python3 -m tests.selftest
@@ -48,11 +50,36 @@ class RecyclerE2E(unittest.TestCase):
         os.makedirs(self.log_dir, exist_ok=True)
         os.makedirs(self.control_dir, exist_ok=True)
 
+        self.procs: list[tuple[str, subprocess.Popen]] = []
+        self._start_writers()
+
+        self.app = create_app(self.log_dir, self.control_dir, "app.log")
+        self.client = self.app.test_client()
+
+    def tearDown(self) -> None:
+        self._stop_writers()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _stop_writers(self) -> None:
+        for _, p in self.procs:
+            try:
+                p.send_signal(signal.SIGTERM)
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+            try:
+                if p.stdout:
+                    p.stdout.close()
+            except Exception:
+                pass
+        self.procs = []
+
+    def _start_writers(self, extra_env: dict[str, str] | None = None) -> None:
         env = os.environ.copy()
-        # 子进程用 -I 隔离运行；不用 PYTHONPATH（-I 会忽略它），改为 cwd=ROOT 定位 app 包
         env["LOG_PATH"] = self.log_path
         env["CONTROL_DIR"] = self.control_dir
         env["WRITER_INTERVAL"] = "0.05"
+        env.update(extra_env or {})
         self.procs = []
         for wid in ("writer-a", "writer-b"):
             env_w = env.copy()
@@ -63,24 +90,33 @@ class RecyclerE2E(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.procs.append((wid, p))
-
         wait_until(lambda: len(control.list_writer_pids(self.control_dir)) == 2,
                    label="两个 writer 上线")
-        # 等日志真正被写入
         wait_until(lambda: os.path.exists(self.log_path) and os.path.getsize(self.log_path) > 0,
                    label="日志开始写入")
 
-        self.app = create_app(self.log_dir, self.control_dir, "app.log")
-        self.client = self.app.test_client()
-
-    def tearDown(self) -> None:
-        for _, p in self.procs:
+    def _restart_writers(self, extra_env: dict[str, str]) -> None:
+        """用不同的上报故障注入参数重启两个 writer（模拟慢盘/写入失败）。"""
+        self._stop_writers()
+        # 清掉旧写入留下的 pid 文件，避免误判新进程
+        for path in Path(self.control_dir).glob("writer-*.pid"):
             try:
-                p.send_signal(signal.SIGTERM)
-                p.wait(timeout=5)
-            except Exception:
-                p.kill()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+                path.unlink()
+            except OSError:
+                pass
+        self._start_writers(extra_env)
+
+    def _wait_reports_settled(self, req_id: str, timeout: float = 5.0) -> dict:
+        """慢上报下，终态落盘前可能短暂读到积压的进度；等待其稳定。"""
+        wait_until(
+            lambda: (control.read_task(self.control_dir, req_id) or {}).get("reports")
+            and all(
+                r["state"] in ("done", "failed", "skipped", "noop")
+                for r in control.read_task(self.control_dir, req_id)["reports"]
+            ),
+            timeout=timeout, label="状态文件进入终态",
+        )
+        return control.read_task(self.control_dir, req_id)
 
     # ------------------------------------------------------------ 辅助
     def state(self) -> dict:
@@ -358,6 +394,85 @@ class RecyclerE2E(unittest.TestCase):
         s2 = os.path.getsize(self.log_path)
         self.assertGreater(s2, s1)
         print("    ✔ 两个 writer 全程存活，当前日志持续追加")
+
+    # ------------------------------------------------------------ 场景 H：慢上报
+    def _old_log_growth_setup(self) -> int:
+        """轮转并删除旧日志，返回旧 inode（两个 writer 仍持有并继续写它）。"""
+        old_inode = os.stat(self.log_path).st_ino
+        rotated = self.client.post("/rotate", headers={"Accept": "application/json"}) \
+            .get_json()["rotated_to"]
+        self.client.post("/delete", data={"name": rotated},
+                         headers={"Accept": "application/json"})
+        wait_until(lambda: self.find_deleted(old_inode) is not None,
+                   label="旧 inode 进入已删除列表")
+        return old_inode
+
+    def test_h_slow_status_write_does_not_block_append_or_reopen(self) -> None:
+        print("\n[H] 慢上报：状态写入慢时日志仍增长、旧 fd 仍按延迟释放、终态补齐")
+
+        # 每次状态落盘人为放慢 1.5s；旧实现会在写线程的锁内同步 fsync，
+        # 追加与重开都会被卡住。
+        self._restart_writers({"STATUS_WRITE_DELAY": "1.5"})
+        old_inode = self._old_log_growth_setup()
+
+        before = self.find_deleted(old_inode)["size_bytes"]
+        time.sleep(0.8)
+        after = self.find_deleted(old_inode)["size_bytes"]
+        self.assertGreater(after, before, "慢上报期间日志仍必须持续增长")
+
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode),
+            "delay_before_open": "0",
+            "delay_after_open": "0.5",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+
+        # 旧 fd 的释放只取决于延迟时序，不应被上报拖到很久以后。
+        wait_until(lambda: not procinspect.find_holders_for_inode(self.log_dir, old_inode),
+                   timeout=6.0, label="慢上报下旧 inode 按延迟释放")
+        rc = self.client.get(f"/api/release-check?inode={old_inode}").get_json()
+        self.assertTrue(rc["released"], f"释放检查应报已释放：{rc}")
+
+        # 上报虽慢，恢复后仍应把各 writer 的实际终态补齐。
+        task = self.wait_task_terminal(req_id, timeout=25.0)
+        self.assertTrue(all(r["state"] == "done" for r in task["reports"]),
+                        json.dumps(task, ensure_ascii=False))
+        inodes = self.writer_inodes()
+        self.assertEqual(len(inodes), 2, f"两个 writer 应继续写新当前日志：{inodes}")
+        print("    ✔ 状态落盘慢 1.5s/次时，追加未中断、旧 fd 按时释放、终态补齐")
+
+    # ------------------------------------------------------------ 场景 I：暂时写入失败
+    def test_i_transient_status_failure_still_finishes_and_backfills(self) -> None:
+        print("\n[I] 上报暂时失败：重开仍完成，恢复后补齐各任务实际终态")
+
+        # 每个 writer 前 6 次状态写入都失败（0.2s 退避重试），旧实现会在
+        # 写状态处抛异常，把重开打断在切换之后、关闭旧 fd 之前。
+        self._restart_writers({"STATUS_FAIL_ATTEMPTS": "6", "STATUS_WRITE_DELAY": "0"})
+        old_inode = self._old_log_growth_setup()
+
+        before = self.find_deleted(old_inode)["size_bytes"]
+        time.sleep(0.6)
+        self.assertGreater(self.find_deleted(old_inode)["size_bytes"], before,
+                           "上报失败期间日志仍必须持续增长")
+
+        req_id = self.client.post("/reopen", data={
+            "inode": str(old_inode),
+            "delay_before_open": "0",
+            "delay_after_open": "0",
+        }, headers={"Accept": "application/json"}).get_json()["req_id"]
+
+        # 即使状态文件一度写不出去，旧 fd 也必须真的被关闭、空间释放。
+        wait_until(lambda: not procinspect.find_holders_for_inode(self.log_dir, old_inode),
+                   timeout=8.0, label="上报失败下旧 inode 仍被释放")
+        rc = self.client.get(f"/api/release-check?inode={old_inode}").get_json()
+        self.assertTrue(rc["released"], f"释放检查应报已释放：{rc}")
+
+        # 恢复后补报终态（只更新任务状态，不重新执行重开）。
+        task = self.wait_task_terminal(req_id, timeout=25.0)
+        self.assertTrue(all(r["state"] == "done" for r in task["reports"]),
+                        json.dumps(task, ensure_ascii=False))
+        for _, p in self.procs:
+            self.assertIsNone(p.poll(), "上报失败不应打死写进程")
+        print("    ✔ 暂时写入失败后重开完成、旧文件释放、恢复后补齐 done 终态")
 
 
 if __name__ == "__main__":

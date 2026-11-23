@@ -2,8 +2,10 @@
 
 目录布局（CONTROL_DIR）：
   requests/<req_id>.json              web 下发的重开请求
-  status/<req_id>__<writer_id>.json   各写进程回报的状态（原子 rename 写入）
+  status/<req_id>__<writer_id>.json   各写进程回报的状态（原子 replace 写入）
   writer-<writer_id>.pid              写进程 PID
+
+状态文件由写进程侧的异步上报线程写入（见 app/status.py），文件格式不变。
 """
 from __future__ import annotations
 
