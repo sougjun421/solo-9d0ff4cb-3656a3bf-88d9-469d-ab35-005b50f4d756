@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linux 日志回收台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>Linux 日志回收台</h1>
+  <div class="meta">
+    日志目录 <code>{{ state.log_dir }}</code> ｜ 控制目录 <code>{{ state.control_dir }}</code>
+    ｜ 写进程：
+    {% if state.writers %}
+      {% for wid, pid in state.writers.items() %}<span class="badge">{{ wid }}(pid={{ pid }})</span>{% endfor %}
+    {% else %}<span class="badge warn">未发现写进程</span>{% endif %}
+    ｜ <label><input type="checkbox" id="autorefresh" checked> 3 秒自动刷新</label>
+    ｜ <button onclick="location.reload()">手动刷新</button>
+  </div>
+</header>
+
+<!-- 当前日志 -->
+<section>
+  <h2>① 当前日志</h2>
+  {% if state.current_log %}
+  <table>
+    <tr><th>文件</th><th>inode</th><th>逻辑大小</th><th>实际占用（块）</th><th>持有进程</th></tr>
+    <tr>
+      <td><code>{{ state.current_log.name }}</code></td>
+      <td>{{ state.current_log.inode }}</td>
+      <td>{{ state.current_log.size_bytes }} B</td>
+      <td>{{ state.current_log.allocated_bytes }} B</td>
+      <td>
+        {% for h in state.current_log.holders %}
+          <span class="badge">pid={{ h.pid }} {{ h.comm }} fd={{ h.fd }} {{ h.flags_text }}</span>
+        {% else %}<span class="badge warn">无人持有</span>{% endfor %}
+      </td>
+    </tr>
+  </table>
+  {% else %}
+  <p class="warn">当前日志不存在，点下方按钮立即创建。</p>
+  {% endif %}
+  <form method="post" action="{{ url_for('rotate') }}">
+    <button type="submit" class="primary">轮转当前日志（重命名并新建空文件，重开期间也可点）</button>
+  </form>
+</section>
+
+<!-- 磁盘上的旧文件 -->
+<section>
+  <h2>② 磁盘上的旧轮转文件</h2>
+  {% if state.rotated_files %}
+  <table>
+    <tr><th>文件名</th><th>大小</th><th>实际占用</th><th>修改时间</th><th>操作</th></tr>
+    {% for f in state.rotated_files %}
+    <tr>
+      <td><code>{{ f.name }}</code></td>
+      <td>{{ f.size_bytes }} B</td>
+      <td>{{ f.allocated_bytes }} B</td>
+      <td>{{ f.mtime }}</td>
+      <td>
+        <form method="post" action="{{ url_for('delete_file') }}" style="display:inline">
+          <input type="hidden" name="name" value="{{ f.name }}">
+          <button type="submit" class="danger"
+                  onclick="return confirm('确认删除 {{ f.name }}？若仍被进程持有，空间不会释放。')">删除</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">暂无旧轮转文件。</p>{% endif %}
+</section>
+
+<!-- 已删除但仍被持有：核心回收区 -->
+<section>
+  <h2>③ 已删除但仍被持有的日志（空间未释放）</h2>
+  {% if state.deleted_held %}
+    {% for item in state.deleted_held %}
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <strong><code>{{ item.name }}</code></strong>
+          <span class="muted">（原路径 {{ item.path }}，已从目录项删除 nlink={{ item.nlink }}）</span>
+        </div>
+        <div>
+          inode=<strong>{{ item.inode }}</strong> ｜
+          逻辑大小 {{ item.size_bytes }} B ｜
+          实际占用 <strong class="danger">{{ item.allocated_bytes }} B</strong>（{{ item.blocks }} 块）
+        </div>
+      </div>
+
+      <table>
+        <tr><th>PID</th><th>进程名</th><th>fd</th><th>打开标志</th><th>命令行</th></tr>
+        {% for h in item.holders %}
+        <tr>
+          <td>{{ h.pid }}</td><td>{{ h.comm }}</td><td>{{ h.fd }}</td>
+          <td>{{ h.flags_text }}</td><td class="cmdline">{{ h.cmdline }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+
+      <form method="post" action="{{ url_for('reopen') }}" class="reopen-form">
+        <input type="hidden" name="inode" value="{{ item.inode }}">
+        <label>打开前延迟 <input type="number" name="delay_before_open" value="0" min="0" step="0.5"> s
+          <span class="muted">（此阶段仍持有所选文件，可去①再次轮转）</span></label>
+        <label>切换后关闭旧 fd 前延迟 <input type="number" name="delay_after_open" value="0" min="0" step="0.5"> s</label>
+        <label><input type="checkbox" name="simulate_fail" value="1"> 故障注入：模拟打开失败（应继续写原文件）</label>
+        <button type="submit" class="primary">对该 inode 发起一路重开</button>
+        <button type="button" onclick="releaseCheck({{ item.inode }}, this)">确认是否已释放</button>
+      </form>
+      <div class="release-result muted"></div>
+    </div>
+    {% endfor %}
+  {% else %}
+  <p class="muted">没有已删除仍被持有的文件——日志空间均已正常释放。</p>
+  {% endif %}
+</section>
+
+<!-- 其他仍被持有的活文件 -->
+<section>
+  <h2>④ 其他仍被持有的日志文件（磁盘上仍存在）</h2>
+  {% if state.live_held %}
+  <table>
+    <tr><th>文件</th><th>inode</th><th>逻辑大小</th><th>实际占用</th><th>持有进程</th></tr>
+    {% for item in state.live_held %}
+    <tr>
+      <td><code>{{ item.name }}</code></td>
+      <td>{{ item.inode }}</td>
+      <td>{{ item.size_bytes }} B</td>
+      <td>{{ item.allocated_bytes }} B</td>
+      <td>{% for h in item.holders %}<span class="badge">pid={{ h.pid }} {{ h.comm }} fd={{ h.fd }}</span>{% endfor %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">无。</p>{% endif %}
+</section>
+
+<!-- 重开任务 -->
+<section>
+  <h2>⑤ 重开任务</h2>
+  {% if state.tasks %}
+  {% for task in state.tasks %}
+  <div class="card task">
+    <div class="card-head">
+      <div>
+        任务 <code>{{ task.request.req_id }}</code>
+        目标 inode=<strong>{{ task.request.inode }}</strong>
+        延迟 {{ task.request.delay_before_open }}s + {{ task.request.delay_after_open }}s
+        {% if task.request.simulate_fail %}<span class="badge warn">故障注入</span>{% endif %}
+      </div>
+      <form method="post" action="{{ url_for('tasks_dismiss') }}" style="display:inline">
+        <input type="hidden" name="req_id" value="{{ task.request.req_id }}">
+        <button type="submit">清除记录</button>
+      </form>
+    </div>
+    <table>
+      <tr><th>写进程</th><th>PID</th><th>状态</th><th>阶段</th><th>说明</th></tr>
+      {% for r in task.reports %}
+      <tr>
+        <td>{{ r.writer_id }}</td><td>{{ r.pid }}</td>
+        <td><span class="badge state-{{ r.state }}">{{ r.state }}</span></td>
+        <td>{{ r.phase or '-' }}</td><td>{{ r.message }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="muted">写进程尚未接单（轮询间隔 1s）……</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endfor %}
+  {% else %}<p class="muted">暂无重开任务。</p>{% endif %}
+</section>
+
+<script>
+async function releaseCheck(inode, btn) {
+  const box = btn.closest('.reopen-form').parentElement.querySelector('.release-result');
+  box.textContent = '正在检查 /proc ……';
+  const resp = await fetch(`/api/release-check?inode=${inode}`);
+  const data = await resp.json();
+  if (data.released) {
+    box.innerHTML = `<span class="ok">✔ ${data.message}</span>`;
+  } else {
+    const rows = data.remaining_holders.map(h =>
+      `pid=${h.pid} ${h.comm} fd=${h.fd} ${h.flags_text}`).join('；');
+    box.innerHTML = `<span class="danger">✖ ${data.message}</span>：${rows}`;
+  }
+}
+
+// 自动刷新：输入框聚焦或表单被改动时暂停，避免打断值班员填写延迟
+let formDirty = false;
+document.addEventListener('input', () => { formDirty = true; });
+document.addEventListener('submit', () => { formDirty = false; });
+setInterval(() => {
+  const cb = document.getElementById('autorefresh');
+  if (!cb.checked || formDirty) return;
+  const active = document.activeElement;
+  if (active && (active.tagName === 'INPUT' || active.tagName === 'SELECT')) return;
+  location.reload();
+}, 3000);
+</script>
+</body>
+</html>

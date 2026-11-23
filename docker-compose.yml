@@ -1,0 +1,20 @@
+services:
+  log-recycler:
+    build: .
+    image: log-recycler:demo
+    container_name: log-recycler
+    ports:
+      - "8080:8080"
+    environment:
+      # 写进程每隔 0.2s 追加一行，便于观察持有者与字节数变化
+      WRITER_INTERVAL: "0.2"
+    volumes:
+      # 日志与控制目录独立成卷，容器重建后历史文件仍在，便于复现问题
+      - log_data:/var/log/recycler
+      - run_data:/var/run/log-recycler
+    # 三个进程同处容器的 PID 命名空间，root 可直接读 /proc/<pid>/fd
+    restart: unless-stopped
+
+volumes:
+  log_data:
+  run_data:
